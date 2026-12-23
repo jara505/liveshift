@@ -1,0 +1,8 @@
+.pi
+.codanna/
+.fastembed_cache
+.codannaignore
+AGENTS.md
+docs/
+diagram.html
+system_context.md

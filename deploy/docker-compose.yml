@@ -1,0 +1,46 @@
+version: "3.8"
+
+services:
+  postgres:
+    image: docker.io/library/postgres:16-alpine
+    container_name: liveshift_postgres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB: liveshift
+      POSTGRES_USER: liveshift
+      POSTGRES_PASSWORD: liveshift
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U liveshift -d liveshift"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - liveshift-net
+
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: liveshift_api
+    environment:
+      DATABASE_URL: postgres://liveshift:liveshift@postgres:5432/liveshift?sslmode=disable
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: liveshift
+      DB_PASSWORD: liveshift
+      DB_NAME: liveshift
+    ports:
+      - "8080:8080"
+    networks:
+      - liveshift-net
+
+networks:
+  liveshift-net:
+    driver: bridge
+
+volumes:
+  pgdata:
+    name: liveshift_pgdata
