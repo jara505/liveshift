@@ -1,5 +1,16 @@
 -- 002_v2_target.sql
 -- Schema v2 (clean architecture target)
+--
+-- Order: apply 001_v1_initial.sql first on a fresh database, then this file.
+-- On an existing v1 database, this file must NOT be applied blindly: IF NOT EXISTS
+-- preserves the v1 integer columns while the final INSERT records version 002,
+-- leaving a mismatched schema that Preflight will reject.
+-- For a fresh v2-only target, this file is self-sufficient (creates schema_migrations).
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version VARCHAR(255) PRIMARY KEY,
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
 CREATE TYPE reaction_emoji AS ENUM ('👍', '👎', '❤️', '😂', '🎉', '🔥');
 
