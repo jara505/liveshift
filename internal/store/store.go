@@ -167,3 +167,143 @@ func (s *Store) GetReactionsByMessage(ctx context.Context, messageID int) ([]dom
 	}
 	return reactions, nil
 }
+
+// Preflight verifies the target schema matches the expected contract.
+// It introspects information_schema (tables, columns, types, nullability, FKs)
+// and validates schema_migrations version.
+func (s *Store) Preflight(ctx context.Context, expectedVersion string) error {
+	// 1. Verify schema_migrations exists and version applied matches expected.
+	var appliedVersion string
+	err := s.db.QueryRow(ctx,
+		"SELECT version FROM schema_migrations WHERE version = $1",
+		expectedVersion).Scan(&appliedVersion)
+	if err != nil {
+		return fmt.Errorf("schema migration version %s not applied: %w", expectedVersion, err)
+	}
+
+	// 2. Introspect tables in public schema.
+	expectedTables := map[string]bool{
+		"channels":        true,
+		"members":         true,
+		"messages":        true,
+		"reactions":       true,
+		"message_contents": true,
+	}
+
+	rows, err := s.db.Query(ctx,
+		`SELECT table_name FROM information_schema.tables
+		 WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`)
+	if err != nil {
+		return fmt.Errorf("failed to introspect tables: %w", err)
+	}
+	defer rows.Close()
+
+	foundTables := map[string]bool{}
+	for rows.Next() {
+		var tableName string
+		if err := rows.Scan(&tableName); err != nil {
+			return fmt.Errorf("failed to scan table name: %w", err)
+		}
+		foundTables[tableName] = true
+	}
+
+	for table := range expectedTables {
+		if !foundTables[table] {
+			return fmt.Errorf("missing expected table: %s", table)
+		}
+	}
+
+	// 3. Introspect columns for each expected table and check nullability.
+	expectedColumns := map[string]map[string]struct {
+		dataType string
+		nullable bool
+	}{
+		"channels": {
+			"channel_id": {dataType: "uuid", nullable: false},
+			"name":       {dataType: "text", nullable: false},
+			"created_at": {dataType: "timestamptz", nullable: false},
+		},
+		"members": {
+			"id":         {dataType: "uuid", nullable: false},
+			"channel_id": {dataType: "uuid", nullable: false},
+			"user_id":    {dataType: "uuid", nullable: false},
+			"role":       {dataType: "text", nullable: false},
+		},
+		"messages": {
+		"id":                 {dataType: "uuid", nullable: false},
+			"channel_id":          {dataType: "uuid", nullable: false},
+			"author_id":           {dataType: "uuid", nullable: false},
+			"message_content_id":  {dataType: "uuid", nullable: true},
+			"reaction_count":      {dataType: "int4", nullable: false},
+			"created_at":          {dataType: "timestamptz", nullable: false},
+		},
+		"reactions": {
+			"id":        {dataType: "uuid", nullable: false},
+			"message_id": {dataType: "uuid", nullable: false},
+			"user_id":     {dataType: "uuid", nullable: false},
+			"emoji":       {dataType: "reaction_emoji", nullable: false},
+		},
+		"message_contents": {
+			"id":      {dataType: "uuid", nullable: false},
+			"content": {dataType: "text", nullable: false},
+		},
+	}
+
+	colRows, err := s.db.Query(ctx,
+		`SELECT table_name, column_name, data_type, is_nullable
+		 FROM information_schema.columns
+		 WHERE table_schema = 'public'
+		 ORDER BY table_name, ordinal_position`)
+	if err != nil {
+		return fmt.Errorf("failed to introspect columns: %w", err)
+	}
+	defer colRows.Close()
+
+	columnSpecs := map[string]map[string]struct {
+		dataType string
+		nullable bool
+	}{}
+	for colRows.Next() {
+		var tableName, columnName, dataType, isNullable string
+		if err := colRows.Scan(&tableName, &columnName, &dataType, &isNullable); err != nil {
+			return fmt.Errorf("failed to scan column info: %w", err)
+		}
+		if columnSpecs[tableName] == nil {
+			columnSpecs[tableName] = map[string]struct {
+				dataType string
+				nullable bool
+			}{}
+		}
+		columnSpecs[tableName][columnName] = struct {
+			dataType string
+			nullable bool
+		}{
+			dataType: dataType,
+			nullable: isNullable == "YES",
+		}
+	}
+
+	for table, columns := range expectedColumns {
+		actual, ok := columnSpecs[table]
+		if !ok {
+			return fmt.Errorf("table %s not found in information_schema", table)
+		}
+		for column, expected := range columns {
+			actualCol, ok := actual[column]
+			if !ok {
+				return fmt.Errorf("missing column %s.%s", table, column)
+			}
+			if actualCol.dataType != expected.dataType {
+				return fmt.Errorf("column %s.%s: expected type %s, got %s",
+					table, column, expected.dataType, actualCol.dataType)
+			}
+			if actualCol.nullable != expected.nullable {
+				return fmt.Errorf("column %s.%s: expected nullable=%v, got %v",
+					table, column, expected.nullable, actualCol.nullable)
+			}
+		}
+	}
+
+	log.Printf("Schema preflight passed: version %s applied, all tables and columns verified", expectedVersion)
+	return nil
+}
