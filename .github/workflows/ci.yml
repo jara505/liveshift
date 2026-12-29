@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: liveshift
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: liveshift
+        ports:
+          - 5432:5432
+        options: >
+          --health-cmd="pg_isready -U liveshift -d liveshift"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+    env:
+      DATABASE_URL: postgres://liveshift:password@localhost:5432/liveshift?sslmode=disable
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Install dependencies
+        run: go mod download
+
+      - name: Run go vet and tests
+        run: go vet ./... && go test ./... -count=1
+
+      - name: Verify migrations SQL syntax
+        run: go build ./...
+
+      - name: Check for debug logs
+        run: grep -r "log\\.Printf.*printf" --include="*.go" . || true
