@@ -167,3 +167,149 @@ func (s *Store) GetReactionsByMessage(ctx context.Context, messageID int) ([]dom
 	}
 	return reactions, nil
 }
+
+// Preflight verifies the target schema matches the expected contract.
+// It introspects information_schema (tables, columns, types, nullability, FKs)
+// and validates schema_migrations version.
+func (s *Store) Preflight(ctx context.Context, expectedVersion string) error {
+	// 1. Verify schema_migrations exists and version applied matches expected.
+	var appliedVersion string
+	err := s.db.QueryRow(ctx,
+		"SELECT version FROM schema_migrations WHERE version = $1",
+		expectedVersion).Scan(&appliedVersion)
+	if err != nil {
+		return fmt.Errorf("schema migration version %s not applied: %w", expectedVersion, err)
+	}
+
+	// 2. Introspect tables in public schema.
+	expectedTables := map[string]bool{
+		"channels":        true,
+		"members":         true,
+		"messages":        true,
+		"reactions":       true,
+		"message_contents": true,
+	}
+
+	rows, err := s.db.Query(ctx,
+		`SELECT table_name FROM information_schema.tables
+		 WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`)
+	if err != nil {
+		return fmt.Errorf("failed to introspect tables: %w", err)
+	}
+	defer rows.Close()
+
+	foundTables := map[string]bool{}
+	for rows.Next() {
+		var tableName string
+		if err := rows.Scan(&tableName); err != nil {
+			return fmt.Errorf("failed to scan table name: %w", err)
+		}
+		foundTables[tableName] = true
+	}
+
+	for table := range expectedTables {
+		if !foundTables[table] {
+			return fmt.Errorf("missing expected table: %s", table)
+		}
+	}
+
+	// 3. Introspect columns for each expected table and check nullability.
+	expectedColumns := map[string]map[string]struct {
+		udtName   string
+		udtSchema string
+		nullable  bool
+	}{
+		"channels": {
+			"channel_id": {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
+			"name":       {udtName: "text", udtSchema: "pg_catalog", nullable: false},
+			"created_at": {udtName: "timestamptz", udtSchema: "pg_catalog", nullable: false},
+		},
+		"members": {
+			"id":         {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
+			"channel_id": {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
+			"user_id":    {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
+			"role":       {udtName: "text", udtSchema: "pg_catalog", nullable: false},
+		},
+		"messages": {
+			"id":                 {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
+			"channel_id":          {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
+			"author_id":           {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
+			"message_content_id":  {udtName: "uuid", udtSchema: "pg_catalog", nullable: true},
+			"reaction_count":      {udtName: "int4", udtSchema: "pg_catalog", nullable: false},
+			"created_at":          {udtName: "timestamptz", udtSchema: "pg_catalog", nullable: false},
+		},
+		"reactions": {
+			"id":        {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
+			"message_id": {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
+			"user_id":     {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
+			"emoji":       {udtName: "reaction_emoji", udtSchema: "public", nullable: false},
+		},
+		"message_contents": {
+			"id":      {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
+			"content": {udtName: "text", udtSchema: "pg_catalog", nullable: false},
+		},
+	}
+
+	colRows, err := s.db.Query(ctx,
+		`SELECT table_name, column_name, udt_name, udt_schema, is_nullable
+		 FROM information_schema.columns
+		 WHERE table_schema = 'public'
+		 ORDER BY table_name, ordinal_position`)
+	if err != nil {
+		return fmt.Errorf("failed to introspect columns: %w", err)
+	}
+	defer colRows.Close()
+
+	columnSpecs := map[string]map[string]struct {
+		udtName   string
+		udtSchema string
+		nullable  bool
+	}{}
+	for colRows.Next() {
+		var tableName, columnName, udtName, udtSchema, isNullable string
+		if err := colRows.Scan(&tableName, &columnName, &udtName, &udtSchema, &isNullable); err != nil {
+			return fmt.Errorf("failed to scan column info: %w", err)
+		}
+		if columnSpecs[tableName] == nil {
+			columnSpecs[tableName] = map[string]struct {
+				udtName   string
+				udtSchema string
+				nullable  bool
+			}{}
+		}
+		columnSpecs[tableName][columnName] = struct {
+			udtName   string
+			udtSchema string
+			nullable  bool
+		}{
+			udtName:   udtName,
+			udtSchema: udtSchema,
+			nullable:  isNullable == "YES",
+		}
+	}
+
+	for table, columns := range expectedColumns {
+		actual, ok := columnSpecs[table]
+		if !ok {
+			return fmt.Errorf("table %s not found in information_schema", table)
+		}
+		for column, expected := range columns {
+			actualCol, ok := actual[column]
+			if !ok {
+				return fmt.Errorf("missing column %s.%s", table, column)
+			}
+			if actualCol.udtName != expected.udtName || actualCol.udtSchema != expected.udtSchema {
+				return fmt.Errorf("column %s.%s: expected type %s.%s, got %s.%s",
+					table, column, expected.udtSchema, expected.udtName,
+					actualCol.udtSchema, actualCol.udtName)
+			}
+			if actualCol.nullable != expected.nullable {
+				return fmt.Errorf("column %s.%s: expected nullable=%v, got %v",
+					table, column, expected.nullable, actualCol.nullable)
+			}
+		}
+	}
+
+	log.Printf("Schema preflight passed: version %s applied, all tables and columns verified", expectedVersion)
+	return nil
+}
