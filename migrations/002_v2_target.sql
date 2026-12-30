@@ -48,4 +48,20 @@ CREATE TABLE IF NOT EXISTS reactions (
     emoji reaction_emoji NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS migration_state (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    phase TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (phase)
+);
+
+CREATE INDEX IF NOT EXISTS migration_state_phase_idx ON migration_state (phase);
+
+CREATE TABLE IF NOT EXISTS backfill_checkpoints (
+    table_name TEXT PRIMARY KEY,
+    last_id BIGINT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 INSERT INTO schema_migrations (version) VALUES ('002') ON CONFLICT (version) DO NOTHING;

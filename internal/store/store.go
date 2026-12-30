@@ -5,12 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"time"
 
+	"github.com/example/liveshift/internal/domain"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/example/liveshift/internal/domain"
 )
 
 // Store holds the pgx connection pool.
@@ -57,6 +57,24 @@ func NewWorkerStore(dsn string) (*Store, error) {
 		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
 	return &Store{db: pool}, nil
+}
+
+// ResetTestData removes all rows from v1, v2, outbox and checkpoint tables.
+// Intended for tests/CI only.
+func (s *Store) ResetTestData(ctx context.Context) error {
+	stmts := []string{
+		"TRUNCATE v2_reactions, v2_members, v2_messages, v2_channels RESTART IDENTITY CASCADE",
+		"TRUNCATE reactions, members, messages, channels RESTART IDENTITY CASCADE",
+		"TRUNCATE outbox RESTART IDENTITY CASCADE",
+		"TRUNCATE backfill_checkpoints",
+		"TRUNCATE migration_state",
+	}
+	for _, st := range stmts {
+		if _, err := s.db.Exec(ctx, st); err != nil {
+			return fmt.Errorf("failed to reset test data: %w", err)
+		}
+	}
+	return nil
 }
 
 // Close closes the connection pool.
@@ -119,6 +137,12 @@ func (s *Store) Migrate(ctx context.Context) error {
 
 	CREATE INDEX IF NOT EXISTS migration_state_phase_idx ON migration_state (phase);
 
+	CREATE TABLE IF NOT EXISTS backfill_checkpoints (
+		table_name TEXT PRIMARY KEY,
+		last_id BIGINT NOT NULL DEFAULT 0,
+		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+
 	CREATE TABLE IF NOT EXISTS v2_channels (
 		channel_id INTEGER PRIMARY KEY,
 		name TEXT NOT NULL,
@@ -155,7 +179,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return fmt.Errorf("failed to migrate schema: %w", err)
 	}
 
-	log.Println("Schema migrated (v1 doloroso)")
+	slog.Info("schema migrated", slog.String("schema", "v1"))
 	return nil
 }
 
@@ -182,6 +206,34 @@ func (s *Store) SetMigrationState(ctx context.Context, phase, status string) err
 		phase, status)
 	if err != nil {
 		return fmt.Errorf("failed to set migration state: %w", err)
+	}
+	return nil
+}
+
+// GetBackfillCheckpoint returns the last processed id for a backfilled table.
+// Returns 0 when no checkpoint exists yet.
+func (s *Store) GetBackfillCheckpoint(ctx context.Context, tableName string) (int, error) {
+	var lastID int
+	err := s.db.QueryRow(ctx,
+		"SELECT last_id FROM backfill_checkpoints WHERE table_name = $1", tableName).Scan(&lastID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("failed to get backfill checkpoint: %w", err)
+	}
+	return lastID, nil
+}
+
+// SetBackfillCheckpoint persists the last processed id for a backfilled table.
+func (s *Store) SetBackfillCheckpoint(ctx context.Context, tableName string, lastID int) error {
+	_, err := s.db.Exec(ctx,
+		`INSERT INTO backfill_checkpoints (table_name, last_id, updated_at)
+		 VALUES ($1, $2, NOW())
+		 ON CONFLICT (table_name) DO UPDATE SET last_id = $2, updated_at = NOW()`,
+		tableName, lastID)
+	if err != nil {
+		return fmt.Errorf("failed to set backfill checkpoint: %w", err)
 	}
 	return nil
 }
@@ -344,171 +396,189 @@ func (s *Store) ProcessOutboxBatch(ctx context.Context, batchSize int) (int, err
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("failed to commit tx: %w", err)
 	}
-					return 0, nil
+	return 0, nil
 
 }
 
-// BackfillV1ToV2 copies all existing v1 data to v2 in batches.
-func (s *Store) BackfillV1ToV2(ctx context.Context, batchSize int) (int, error) {
-	total := 0
+// backfillBatchFunc processes one batch for a table and returns the new cursor,
+// the number of rows processed and any error.
+type backfillBatchFunc func(ctx context.Context, lastID int, batchSize int) (int, int, error)
 
-	// Backfill channels (cursor by channel_id to avoid unstable OFFSET pagination).
-	lastChannelID := 0
+// backfillTable runs the standard checkpointed batch loop for a single table.
+func (s *Store) backfillTable(ctx context.Context, tableName string, batchSize int, batch backfillBatchFunc) (int, error) {
+	total := 0
+	lastID, err := s.GetBackfillCheckpoint(ctx, tableName)
+	if err != nil {
+		return total, err
+	}
 	for {
-		rows, err := s.db.Query(ctx,
-			"SELECT channel_id, name, created_at FROM channels WHERE channel_id > $1 ORDER BY channel_id LIMIT $2",
-			lastChannelID, batchSize)
+		newLastID, count, err := batch(ctx, lastID, batchSize)
 		if err != nil {
-			return total, fmt.Errorf("failed to query v1 channels: %w", err)
+			return total, err
 		}
-		count := 0
-		for rows.Next() {
-			var id int
-			var name string
-			var createdAt time.Time
-			if err := rows.Scan(&id, &name, &createdAt); err != nil {
-				rows.Close()
-				return total, err
-			}
-			_, err = s.db.Exec(ctx,
-				"INSERT INTO v2_channels (channel_id, name, created_at) VALUES ($1, $2, $3) ON CONFLICT (channel_id) DO NOTHING",
-				id, name, createdAt)
-			if err != nil {
-				rows.Close()
-				return total, fmt.Errorf("failed to backfill channel: %w", err)
-			}
-			lastChannelID = id
-			count++
+		if count == 0 {
+			break
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return total, fmt.Errorf("failed to iterate v1 channels: %w", err)
+		lastID = newLastID
+		if err := s.SetBackfillCheckpoint(ctx, tableName, lastID); err != nil {
+			return total, err
 		}
-		rows.Close()
 		total += count
 		if count < batchSize {
 			break
 		}
 		time.Sleep(100 * time.Millisecond) // throttle
 	}
+	return total, nil
+}
 
-	// Backfill messages (cursor by id).
-	lastMessageID := 0
-	for {
+// BackfillV1ToV2 copies all existing v1 data to v2 in batches.
+// Checkpoints (last processed id per table) are persisted in backfill_checkpoints
+// so an interrupted run can resume without re-scanning from the start.
+func (s *Store) BackfillV1ToV2(ctx context.Context, batchSize int) (int, error) {
+	total := 0
+
+	// Channels (cursor by channel_id).
+	n, err := s.backfillTable(ctx, "channels", batchSize, func(ctx context.Context, lastID int, batchSize int) (int, int, error) {
+		rows, err := s.db.Query(ctx,
+			"SELECT channel_id, name, created_at FROM channels WHERE channel_id > $1 ORDER BY channel_id LIMIT $2",
+			lastID, batchSize)
+		if err != nil {
+			return lastID, 0, fmt.Errorf("failed to query v1 channels: %w", err)
+		}
+		defer rows.Close()
+		count := 0
+		newLastID := lastID
+		for rows.Next() {
+			var id int
+			var name string
+			var createdAt time.Time
+			if err := rows.Scan(&id, &name, &createdAt); err != nil {
+				return lastID, count, fmt.Errorf("failed to scan v1 channel: %w", err)
+			}
+			if _, err := s.db.Exec(ctx,
+				"INSERT INTO v2_channels (channel_id, name, created_at) VALUES ($1, $2, $3) ON CONFLICT (channel_id) DO NOTHING",
+				id, name, createdAt); err != nil {
+				return lastID, count, fmt.Errorf("failed to backfill channel: %w", err)
+			}
+			newLastID = id
+			count++
+		}
+		if err := rows.Err(); err != nil {
+			return lastID, count, fmt.Errorf("failed to iterate v1 channels: %w", err)
+		}
+		return newLastID, count, nil
+	})
+	if err != nil {
+		return total, err
+	}
+	total += n
+
+	// Messages (cursor by id).
+	n, err = s.backfillTable(ctx, "messages", batchSize, func(ctx context.Context, lastID int, batchSize int) (int, int, error) {
 		rows, err := s.db.Query(ctx,
 			"SELECT id, channel_id, author_id, content, created_at FROM messages WHERE id > $1 ORDER BY id LIMIT $2",
-			lastMessageID, batchSize)
+			lastID, batchSize)
 		if err != nil {
-			return total, fmt.Errorf("failed to query v1 messages: %w", err)
+			return lastID, 0, fmt.Errorf("failed to query v1 messages: %w", err)
 		}
+		defer rows.Close()
 		count := 0
+		newLastID := lastID
 		for rows.Next() {
 			var id, channelID, authorID int
 			var content string
 			var createdAt time.Time
 			if err := rows.Scan(&id, &channelID, &authorID, &content, &createdAt); err != nil {
-				rows.Close()
-				return total, err
+				return lastID, count, fmt.Errorf("failed to scan v1 message: %w", err)
 			}
-			_, err = s.db.Exec(ctx,
+			if _, err := s.db.Exec(ctx,
 				"INSERT INTO v2_messages (id, channel_id, author_id, content, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING",
-				id, channelID, authorID, content, createdAt)
-			if err != nil {
-				rows.Close()
-				return total, fmt.Errorf("failed to backfill message: %w", err)
+				id, channelID, authorID, content, createdAt); err != nil {
+				return lastID, count, fmt.Errorf("failed to backfill message: %w", err)
 			}
-			lastMessageID = id
+			newLastID = id
 			count++
 		}
 		if err := rows.Err(); err != nil {
-			rows.Close()
-			return total, fmt.Errorf("failed to iterate v1 messages: %w", err)
+			return lastID, count, fmt.Errorf("failed to iterate v1 messages: %w", err)
 		}
-		rows.Close()
-		total += count
-		if count < batchSize {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
+		return newLastID, count, nil
+	})
+	if err != nil {
+		return total, err
 	}
+	total += n
 
-	// Backfill members (cursor by id).
-	lastMemberID := 0
-	for {
+	// Members (cursor by id).
+	n, err = s.backfillTable(ctx, "members", batchSize, func(ctx context.Context, lastID int, batchSize int) (int, int, error) {
 		rows, err := s.db.Query(ctx,
 			"SELECT id, channel_id, user_id, role FROM members WHERE id > $1 ORDER BY id LIMIT $2",
-			lastMemberID, batchSize)
+			lastID, batchSize)
 		if err != nil {
-			return total, fmt.Errorf("failed to query v1 members: %w", err)
+			return lastID, 0, fmt.Errorf("failed to query v1 members: %w", err)
 		}
+		defer rows.Close()
 		count := 0
+		newLastID := lastID
 		for rows.Next() {
 			var id, channelID, userID int
 			var role string
 			if err := rows.Scan(&id, &channelID, &userID, &role); err != nil {
-				rows.Close()
-				return total, err
+				return lastID, count, fmt.Errorf("failed to scan v1 member: %w", err)
 			}
-			_, err = s.db.Exec(ctx,
+			if _, err := s.db.Exec(ctx,
 				"INSERT INTO v2_members (channel_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT (channel_id, user_id) DO NOTHING",
-				channelID, userID, role)
-			if err != nil {
-				rows.Close()
-				return total, fmt.Errorf("failed to backfill member: %w", err)
+				channelID, userID, role); err != nil {
+				return lastID, count, fmt.Errorf("failed to backfill member: %w", err)
 			}
-			lastMemberID = id
+			newLastID = id
 			count++
 		}
 		if err := rows.Err(); err != nil {
-			rows.Close()
-			return total, fmt.Errorf("failed to iterate v1 members: %w", err)
+			return lastID, count, fmt.Errorf("failed to iterate v1 members: %w", err)
 		}
-		rows.Close()
-		total += count
-		if count < batchSize {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
+		return newLastID, count, nil
+	})
+	if err != nil {
+		return total, err
 	}
+	total += n
 
-	// Backfill reactions (cursor by id).
-	lastReactionID := 0
-	for {
+	// Reactions (cursor by id).
+	n, err = s.backfillTable(ctx, "reactions", batchSize, func(ctx context.Context, lastID int, batchSize int) (int, int, error) {
 		rows, err := s.db.Query(ctx,
 			"SELECT id, message_id, user_id, emoji FROM reactions WHERE id > $1 ORDER BY id LIMIT $2",
-			lastReactionID, batchSize)
+			lastID, batchSize)
 		if err != nil {
-			return total, fmt.Errorf("failed to query v1 reactions: %w", err)
+			return lastID, 0, fmt.Errorf("failed to query v1 reactions: %w", err)
 		}
+		defer rows.Close()
 		count := 0
+		newLastID := lastID
 		for rows.Next() {
 			var id, messageID, userID int
 			var emoji string
 			if err := rows.Scan(&id, &messageID, &userID, &emoji); err != nil {
-				rows.Close()
-				return total, err
+				return lastID, count, fmt.Errorf("failed to scan v1 reaction: %w", err)
 			}
-			_, err = s.db.Exec(ctx,
+			if _, err := s.db.Exec(ctx,
 				"INSERT INTO v2_reactions (message_id, user_id, emoji) VALUES ($1, $2, $3) ON CONFLICT (message_id, user_id, emoji) DO NOTHING",
-				messageID, userID, emoji)
-			if err != nil {
-				rows.Close()
-				return total, fmt.Errorf("failed to backfill reaction: %w", err)
+				messageID, userID, emoji); err != nil {
+				return lastID, count, fmt.Errorf("failed to backfill reaction: %w", err)
 			}
-			lastReactionID = id
+			newLastID = id
 			count++
 		}
 		if err := rows.Err(); err != nil {
-			rows.Close()
-			return total, fmt.Errorf("failed to iterate v1 reactions: %w", err)
+			return lastID, count, fmt.Errorf("failed to iterate v1 reactions: %w", err)
 		}
-		rows.Close()
-		total += count
-		if count < batchSize {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
+		return newLastID, count, nil
+	})
+	if err != nil {
+		return total, err
 	}
+	total += n
 
 	return total, nil
 }
@@ -763,10 +833,10 @@ func (s *Store) Preflight(ctx context.Context, expectedVersion string) error {
 
 	// 2. Introspect tables in public schema.
 	expectedTables := map[string]bool{
-		"channels":        true,
-		"members":         true,
-		"messages":        true,
-		"reactions":       true,
+		"channels":         true,
+		"members":          true,
+		"messages":         true,
+		"reactions":        true,
 		"message_contents": true,
 	}
 
@@ -812,17 +882,17 @@ func (s *Store) Preflight(ctx context.Context, expectedVersion string) error {
 		},
 		"messages": {
 			"id":                 {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
-			"channel_id":          {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
-			"author_id":           {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
-			"message_content_id":  {udtName: "uuid", udtSchema: "pg_catalog", nullable: true},
-			"reaction_count":      {udtName: "int4", udtSchema: "pg_catalog", nullable: false},
-			"created_at":          {udtName: "timestamptz", udtSchema: "pg_catalog", nullable: false},
+			"channel_id":         {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
+			"author_id":          {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
+			"message_content_id": {udtName: "uuid", udtSchema: "pg_catalog", nullable: true},
+			"reaction_count":     {udtName: "int4", udtSchema: "pg_catalog", nullable: false},
+			"created_at":         {udtName: "timestamptz", udtSchema: "pg_catalog", nullable: false},
 		},
 		"reactions": {
-			"id":        {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
+			"id":         {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
 			"message_id": {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
-			"user_id":     {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
-			"emoji":       {udtName: "reaction_emoji", udtSchema: "public", nullable: false},
+			"user_id":    {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
+			"emoji":      {udtName: "reaction_emoji", udtSchema: "public", nullable: false},
 		},
 		"message_contents": {
 			"id":      {udtName: "uuid", udtSchema: "pg_catalog", nullable: false},
@@ -890,6 +960,6 @@ func (s *Store) Preflight(ctx context.Context, expectedVersion string) error {
 		}
 	}
 
-	log.Printf("Schema preflight passed: version %s applied, all tables and columns verified", expectedVersion)
+	slog.Info("schema preflight passed", slog.String("version", expectedVersion))
 	return nil
 }
