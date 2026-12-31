@@ -144,6 +144,12 @@ func (s *Store) Migrate(ctx context.Context) error {
 		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
 
+	CREATE TABLE IF NOT EXISTS reconcile_checkpoints (
+		table_name TEXT PRIMARY KEY,
+		last_id BIGINT NOT NULL DEFAULT 0,
+		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+
 	CREATE TABLE IF NOT EXISTS v2_channels (
 		channel_id INTEGER PRIMARY KEY,
 		name TEXT NOT NULL,
