@@ -67,6 +67,7 @@ func (s *Store) ResetTestData(ctx context.Context) error {
 		"TRUNCATE reactions, members, messages, channels RESTART IDENTITY CASCADE",
 		"TRUNCATE outbox RESTART IDENTITY CASCADE",
 		"TRUNCATE backfill_checkpoints",
+		"TRUNCATE reconcile_checkpoints",
 		"TRUNCATE migration_state",
 	}
 	for _, st := range stmts {
@@ -138,6 +139,12 @@ func (s *Store) Migrate(ctx context.Context) error {
 	CREATE INDEX IF NOT EXISTS migration_state_phase_idx ON migration_state (phase);
 
 	CREATE TABLE IF NOT EXISTS backfill_checkpoints (
+		table_name TEXT PRIMARY KEY,
+		last_id BIGINT NOT NULL DEFAULT 0,
+		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+
+	CREATE TABLE IF NOT EXISTS reconcile_checkpoints (
 		table_name TEXT PRIMARY KEY,
 		last_id BIGINT NOT NULL DEFAULT 0,
 		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -234,6 +241,35 @@ func (s *Store) SetBackfillCheckpoint(ctx context.Context, tableName string, las
 		tableName, lastID)
 	if err != nil {
 		return fmt.Errorf("failed to set backfill checkpoint: %w", err)
+	}
+	return nil
+}
+
+// GetReconcileCheckpoint returns the last processed id for a reconciled table.
+// Returns 0 when no checkpoint exists yet.
+// Returns 0 when no checkpoint exists yet.
+func (s *Store) GetReconcileCheckpoint(ctx context.Context, tableName string) (int, error) {
+	var lastID int
+	err := s.db.QueryRow(ctx,
+		"SELECT last_id FROM reconcile_checkpoints WHERE table_name = $1", tableName).Scan(&lastID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("failed to get reconcile checkpoint: %w", err)
+	}
+	return lastID, nil
+}
+
+// SetReconcileCheckpoint persists the last processed id for a reconciled table.
+func (s *Store) SetReconcileCheckpoint(ctx context.Context, tableName string, lastID int) error {
+	_, err := s.db.Exec(ctx,
+		`INSERT INTO reconcile_checkpoints (table_name, last_id, updated_at)
+		 VALUES ($1, $2, NOW())
+		 ON CONFLICT (table_name) DO UPDATE SET last_id = $2, updated_at = NOW()`,
+		tableName, lastID)
+	if err != nil {
+		return fmt.Errorf("failed to set reconcile checkpoint: %w", err)
 	}
 	return nil
 }
@@ -582,34 +618,147 @@ func (s *Store) BackfillV1ToV2(ctx context.Context, batchSize int) (int, error) 
 
 	return total, nil
 }
-func (s *Store) ReconcileV1V2(ctx context.Context) (bool, error) {
-	checks := []struct {
-		v1Table string
-		v2Table string
-	}{
-		{"channels", "v2_channels"},
-		{"messages", "v2_messages"},
-		{"members", "v2_members"},
-		{"reactions", "v2_reactions"},
+
+// ReconcileDiff holds the result of reconciling one table.
+// It is exported for use by callers such as cmd/reconcile.
+type ReconcileDiff struct {
+	Table   string
+	V1Count int
+	V2Count int
+	Missing int
+	Extra   int
+}
+
+// ReconcileV1V2 compares v1 and v2 data table by table.
+// It reports counts, missing rows (in v1 but not v2) and extra rows (in v2 but not v1).
+// It never modifies data. Checkpoints are persisted so an interrupted run resumes.
+func (s *Store) ReconcileV1V2(ctx context.Context, batchSize int) ([]ReconcileDiff, error) {
+	type tableSpec struct {
+		name   string
+		idCol  string
+		v2Name string
+	}
+	tables := []tableSpec{
+		{"channels", "channel_id", "v2_channels"},
+		{"messages", "id", "v2_messages"},
+		{"members", "id", "v2_members"},
+		{"reactions", "id", "v2_reactions"},
 	}
 
-	for _, c := range checks {
+	var diffs []ReconcileDiff
+	for _, t := range tables {
 		var v1Count, v2Count int
-		err := s.db.QueryRow(ctx,
-			fmt.Sprintf("SELECT COUNT(*) FROM %s", c.v1Table)).Scan(&v1Count)
+		if err := s.db.QueryRow(ctx,
+			fmt.Sprintf("SELECT COUNT(*) FROM %s", t.name)).Scan(&v1Count); err != nil {
+			return diffs, fmt.Errorf("failed to count %s: %w", t.name, err)
+		}
+		if err := s.db.QueryRow(ctx,
+			fmt.Sprintf("SELECT COUNT(*) FROM %s", t.v2Name)).Scan(&v2Count); err != nil {
+			return diffs, fmt.Errorf("failed to count %s: %w", t.v2Name, err)
+		}
+
+		diff := ReconcileDiff{Table: t.name, V1Count: v1Count, V2Count: v2Count}
+
+		// Missing in v2 (present in v1).
+		missing, err := s.reconcileMissing(ctx, t.name, t.idCol, t.v2Name, batchSize)
 		if err != nil {
-			return false, fmt.Errorf("failed to count %s: %w", c.v1Table, err)
+			return diffs, err
 		}
-		err = s.db.QueryRow(ctx,
-			fmt.Sprintf("SELECT COUNT(*) FROM %s", c.v2Table)).Scan(&v2Count)
+		diff.Missing = missing
+
+		// Extra in v2 (not in v1).
+		extra, err := s.reconcileExtra(ctx, t.v2Name, t.idCol, t.name, batchSize)
 		if err != nil {
-			return false, fmt.Errorf("failed to count %s: %w", c.v2Table, err)
+			return diffs, err
 		}
-		if err := CountMismatch(c.v1Table, v1Count, c.v2Table, v2Count); err != nil {
-			return false, err
-		}
+		diff.Extra = extra
+
+		diffs = append(diffs, diff)
 	}
-	return true, nil
+	return diffs, nil
+}
+
+// reconcileDiff counts ids present in sourceTable but absent from targetTable.
+// checkpointName controls the persisted resume cursor. Uses a batched ANY(
+// check instead of one query per id to avoid N+1 queries.
+func (s *Store) reconcileDiff(ctx context.Context, sourceTable, targetTable, idCol, checkpointName string, batchSize int) (int, error) {
+	total := 0
+	lastID, err := s.GetReconcileCheckpoint(ctx, checkpointName)
+	if err != nil {
+		return 0, err
+	}
+	for {
+		rows, err := s.db.Query(ctx,
+			fmt.Sprintf("SELECT %s FROM %s WHERE %s > $1 ORDER BY %s LIMIT $2", idCol, sourceTable, idCol, idCol),
+			lastID, batchSize)
+		if err != nil {
+			return total, fmt.Errorf("failed to query %s: %w", sourceTable, err)
+		}
+		var ids []int
+		newLastID := lastID
+		for rows.Next() {
+			var id int
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return total, fmt.Errorf("failed to scan %s: %w", sourceTable, err)
+			}
+			ids = append(ids, id)
+			newLastID = id
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return total, fmt.Errorf("failed to iterate %s: %w", sourceTable, err)
+		}
+		if len(ids) == 0 {
+			break
+		}
+
+		// Batch existence check in target table.
+		existing := make(map[int]struct{}, len(ids))
+		qrows, err := s.db.Query(ctx,
+			fmt.Sprintf("SELECT %s FROM %s WHERE %s = ANY($1)", idCol, targetTable, idCol), ids)
+		if err != nil {
+			return total, fmt.Errorf("failed to check %s: %w", targetTable, err)
+		}
+		for qrows.Next() {
+			var id int
+			if err := qrows.Scan(&id); err != nil {
+				qrows.Close()
+				return total, fmt.Errorf("failed to scan %s: %w", targetTable, err)
+			}
+			existing[id] = struct{}{}
+		}
+		qrows.Close()
+		if err := qrows.Err(); err != nil {
+			return total, fmt.Errorf("failed to iterate %s: %w", targetTable, err)
+		}
+
+		for _, id := range ids {
+			if _, ok := existing[id]; !ok {
+				total++
+			}
+		}
+
+		lastID = newLastID
+		if err := s.SetReconcileCheckpoint(ctx, checkpointName, lastID); err != nil {
+			return total, err
+		}
+		if len(ids) < batchSize {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return total, nil
+}
+
+// reconcileMissing counts v1 ids that do not exist in v2.
+func (s *Store) reconcileMissing(ctx context.Context, v1Table, idCol, v2Table string, batchSize int) (int, error) {
+	return s.reconcileDiff(ctx, v1Table, v2Table, idCol, v1Table, batchSize)
+}
+
+// reconcileExtra counts v2 ids that do not exist in v1.
+func (s *Store) reconcileExtra(ctx context.Context, v2Table, idCol, v1Table string, batchSize int) (int, error) {
+	return s.reconcileDiff(ctx, v2Table, v1Table, idCol, v2Table+"_extra", batchSize)
 }
 
 // CompleteMigration sets the migration state to completed if gate is open.

@@ -64,4 +64,10 @@ CREATE TABLE IF NOT EXISTS backfill_checkpoints (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS reconcile_checkpoints (
+    table_name TEXT PRIMARY KEY,
+    last_id BIGINT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 INSERT INTO schema_migrations (version) VALUES ('002') ON CONFLICT (version) DO NOTHING;
