@@ -467,8 +467,7 @@ func (s *Store) ProcessOutboxBatch(ctx context.Context, batchSize int) (int, err
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("failed to commit tx: %w", err)
 	}
-	return 0, nil
-
+	return processed, nil
 }
 
 // backfillBatchFunc processes one batch for a table and returns the new cursor,

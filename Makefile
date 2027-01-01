@@ -1,10 +1,10 @@
-.PHONY: up down reset seed load test lint
+.PHONY: up down reset seed load test lint demo
 
 up:
-	@docker compose up -d
+	@docker compose -f deploy/docker-compose.yml up -d
 
 down:
-	@docker compose down
+	@docker compose -f deploy/docker-compose.yml down
 
 reset: down up
 
@@ -19,3 +19,6 @@ test:
 
 lint:
 	@go vet ./...
+
+demo:
+	@DATABASE_URL=postgres://liveshift:liveshift@localhost:5433/liveshift?sslmode=disable go run ./cmd/demo
