@@ -3,22 +3,38 @@ package api
 import (
 	"encoding/json"
 	"log"
+	"log/slog"
+	"math/rand"
 	"net/http"
 	"strconv"
 	"time"
 
-	"github.com/go-chi/chi/v5"
+	"github.com/example/liveshift/internal/domain"
 	"github.com/example/liveshift/internal/store"
+	"github.com/go-chi/chi/v5"
 )
 
 // Handler defines the HTTP handlers for the API.
 type Handler struct {
-	store *store.Store
+	store             *store.Store
+	trafficPercentage int
 }
 
 // NewHandler creates a new Handler with the given store.
 func NewHandler(s *store.Store) *Handler {
-	return &Handler{store: s}
+	return &Handler{store: s, trafficPercentage: 0}
+}
+
+// NewHandlerWithTraffic creates a new Handler with the given store and traffic percentage.
+// The percentage is clamped to the range [0, 100].
+func NewHandlerWithTraffic(s *store.Store, pct int) *Handler {
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	return &Handler{store: s, trafficPercentage: pct}
 }
 
 // RegisterRoutes registers all HTTP routes.
@@ -143,9 +159,18 @@ func (h *Handler) GetMessages(w http.ResponseWriter, r *http.Request) {
 		// Parse simple timestamp - in production would use proper parsing
 		// For now, we just default to empty (latest messages)
 	}
-	messages, err := h.store.GetMessagesByChannel(r.Context(), channelID, limit, cursor)
+	// Traffic redirection: route reads to v2 based on traffic percentage.
+	useV2 := rand.Intn(100) < h.trafficPercentage
+	var messages []domain.Message
+	if useV2 {
+		messages, err = h.store.GetMessagesByChannelV2(r.Context(), channelID, limit, cursor)
+		slog.Info("traffic routed to v2", slog.Int("channel_id", channelID), slog.Int("traffic_pct", h.trafficPercentage))
+	} else {
+		messages, err = h.store.GetMessagesByChannel(r.Context(), channelID, limit, cursor)
+		slog.Info("traffic routed to v1", slog.Int("channel_id", channelID), slog.Int("traffic_pct", h.trafficPercentage))
+	}
 	if err != nil {
-		log.Printf("error getting messages: %v", err)
+		slog.Error("error getting messages", slog.Any("error", err))
 		http.Error(w, "failed to get messages", http.StatusInternalServerError)
 		return
 	}

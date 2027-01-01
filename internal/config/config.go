@@ -9,15 +9,16 @@ import (
 
 // Config holds the application configuration.
 type Config struct {
-	Port         string `env:"PORT" default:"8080"`
-	DBHost       string `env:"DB_HOST" default:"localhost"`
-	DBPort       string `env:"DB_PORT" default:"5432"`
-	DBUser       string `env:"DB_USER" default:"liveshift"`
-	DBPassword   string `env:"DB_PASSWORD" default:"liveshift"`
-	DBName       string `env:"DB_NAME" default:"liveshift"`
-	SeedAmount   int    `env:"SEED_AMOUNT" default:"10"`
-	LoadgenRPS   int    `env:"LOADGEN_RPS" default:"10"`
-	SeedFixed    bool   `env:"SEED_FIXED" default:"true"`
+	Port       string `env:"PORT" default:"8080"`
+	DBHost     string `env:"DB_HOST" default:"localhost"`
+	DBPort     string `env:"DB_PORT" default:"5432"`
+	DBUser     string `env:"DB_USER" default:"liveshift"`
+	DBPassword string `env:"DB_PASSWORD" default:"liveshift"`
+	DBName     string `env:"DB_NAME" default:"liveshift"`
+	SeedAmount int    `env:"SEED_AMOUNT" default:"10"`
+	LoadgenRPS int    `env:"LOADGEN_RPS" default:"10"`
+	SeedFixed  bool   `env:"SEED_FIXED" default:"true"`
+	TrafficPct int    `env:"TRAFFIC_PERCENTAGE" default:"0"`
 }
 
 // LoadConfig loads configuration from environment variables and .env file.
