@@ -67,6 +67,7 @@ func (s *Store) ResetTestData(ctx context.Context) error {
 		"TRUNCATE reactions, members, messages, channels RESTART IDENTITY CASCADE",
 		"TRUNCATE outbox RESTART IDENTITY CASCADE",
 		"TRUNCATE backfill_checkpoints",
+		"TRUNCATE traffic_config",
 		"TRUNCATE reconcile_checkpoints",
 		"TRUNCATE migration_state",
 	}
@@ -141,6 +142,12 @@ func (s *Store) Migrate(ctx context.Context) error {
 	CREATE TABLE IF NOT EXISTS backfill_checkpoints (
 		table_name TEXT PRIMARY KEY,
 		last_id BIGINT NOT NULL DEFAULT 0,
+		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+
+	CREATE TABLE IF NOT EXISTS traffic_config (
+		key TEXT PRIMARY KEY,
+		value INT NOT NULL DEFAULT 0,
 		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
 
@@ -259,6 +266,34 @@ func (s *Store) GetReconcileCheckpoint(ctx context.Context, tableName string) (i
 		return 0, fmt.Errorf("failed to get reconcile checkpoint: %w", err)
 	}
 	return lastID, nil
+}
+
+// GetTrafficPercentage returns the current traffic percentage routed to v2.
+// Returns 0 when no config exists yet.
+func (s *Store) GetTrafficPercentage(ctx context.Context) (int, error) {
+	var pct int
+	err := s.db.QueryRow(ctx,
+		"SELECT value FROM traffic_config WHERE key = 'percentage'").Scan(&pct)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("failed to get traffic percentage: %w", err)
+	}
+	return pct, nil
+}
+
+// SetTrafficPercentage persists the traffic percentage routed to v2.
+func (s *Store) SetTrafficPercentage(ctx context.Context, pct int) error {
+	_, err := s.db.Exec(ctx,
+		`INSERT INTO traffic_config (key, value, updated_at)
+		 VALUES ('percentage', $1, NOW())
+		 ON CONFLICT (key) DO UPDATE SET value = $1, updated_at = NOW()`,
+		pct)
+	if err != nil {
+		return fmt.Errorf("failed to set traffic percentage: %w", err)
+	}
+	return nil
 }
 
 // SetReconcileCheckpoint persists the last processed id for a reconciled table.
@@ -934,6 +969,30 @@ func (s *Store) GetMessagesByChannel(ctx context.Context, channelID, limit int, 
 		}
 		if content.Valid {
 			m.Content = content.String
+		}
+		messages = append(messages, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return messages, nil
+}
+
+// GetMessagesByChannelV2 lists messages from v2 for a channel with pagination.
+func (s *Store) GetMessagesByChannelV2(ctx context.Context, channelID, limit int, beforeCreatedAt time.Time) ([]domain.Message, error) {
+	rows, err := s.db.Query(ctx,
+		"SELECT id, channel_id, author_id, content, created_at FROM v2_messages WHERE channel_id = $1 AND created_at < $2 ORDER BY created_at DESC LIMIT $3",
+		channelID, beforeCreatedAt, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var messages []domain.Message
+	for rows.Next() {
+		var m domain.Message
+		if err := rows.Scan(&m.ID, &m.ChannelID, &m.AuthorID, &m.Content, &m.CreatedAt); err != nil {
+			return nil, err
 		}
 		messages = append(messages, m)
 	}
