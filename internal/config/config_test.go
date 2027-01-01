@@ -37,17 +37,36 @@ func TestConfigLoad(t *testing.T) {
 }
 
 func TestConfigDatabaseURL(t *testing.T) {
-	os.Setenv("DB_HOST", "postgres")
-	os.Setenv("DB_PORT", "5432")
-	os.Setenv("DB_USER", "user")
-	os.Setenv("DB_PASSWORD", "pass")
-	os.Setenv("DB_NAME", "db")
+	// Clear any DATABASE_URL inherited from the runner so the URL is built
+	// from the individual DB_* variables.
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("DB_HOST", "postgres")
+	t.Setenv("DB_PORT", "5432")
+	t.Setenv("DB_USER", "user")
+	t.Setenv("DB_PASSWORD", "pass")
+	t.Setenv("DB_NAME", "db")
 
 	cfg := LoadConfig()
 
 	expected := "postgres://user:pass@postgres:5432/db?sslmode=disable"
 	if cfg.DatabaseURL() != expected {
 		t.Errorf("expected DatabaseURL %s, got %s", expected, cfg.DatabaseURL())
+	}
+}
+
+func TestConfigDatabaseURLFromEnv(t *testing.T) {
+	dsn := "postgres://override:secret@db:5432/custom?sslmode=disable"
+	t.Setenv("DATABASE_URL", dsn)
+	t.Setenv("DB_HOST", "postgres")
+	t.Setenv("DB_PORT", "5432")
+	t.Setenv("DB_USER", "user")
+	t.Setenv("DB_PASSWORD", "pass")
+	t.Setenv("DB_NAME", "db")
+
+	cfg := LoadConfig()
+
+	if cfg.DatabaseURL() != dsn {
+		t.Errorf("expected DatabaseURL %s, got %s", dsn, cfg.DatabaseURL())
 	}
 }
 
