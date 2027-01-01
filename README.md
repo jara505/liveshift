@@ -10,13 +10,13 @@
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white)
 ![Status](https://img.shields.io/badge/Status-In%20Development-yellow?style=for-the-badge)
 
-![LiveShift arquitectura](/diagram.gif?raw=true "&diagrama de arquitectura LiveShift")
-
 <a href="#descripción"><kbd>Descripción</kbd></a>&nbsp;&nbsp;|&nbsp;&nbsp;
 <a href="#fases"><kbd>Fases</kbd></a>&nbsp;&nbsp;|&nbsp;&nbsp;
 <a href="#alcance"><kbd>Alcance</kbd></a>&nbsp;&nbsp;|&nbsp;&nbsp;
 <a href="#stack"><kbd>Stack</kbd></a>&nbsp;&nbsp;|&nbsp;&nbsp;
 <a href="#documentación"><kbd>Documentación</kbd></a>
+
+![Diagrama de arquitectura LiveShift](liveshift-diagram.png)
 
 </div>
 
