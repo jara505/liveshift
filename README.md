@@ -100,6 +100,27 @@ State machine: `INICIADO → SINCRONIZANDO → COPIANDO → VALIDANDO → CORTAN
 
 ---
 
+## Demo
+
+Run the complete migration demo in one command:
+
+```bash
+make demo
+# or
+ go run ./cmd/demo
+```
+
+**Flags:**
+
+| Flag | Default | Description |
+|---|---|---|
+| `--observation` | `2s` | Duration per cutover step (production: 72h) |
+| `--cutover-steps` | `1,10,50,100` | Comma-separated traffic percentages |
+| `--keep` | `false` | Do not stop Docker Compose after demo |
+| `--seed-size` | `100` | Number of test records to seed |
+
+The demo orchestrates all migration phases: preflight → dual-write → backfill → reconciliation → gradual cutover (1%→10%→50%→100%) → TERMINADO. A live view refreshes every second showing phase, traffic percentage, outbox lag, backfill progress, divergences, and gate status.
+
 ## Documentación
 
 | Doc | Content |

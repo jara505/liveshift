@@ -1,4 +1,4 @@
-.PHONY: up down reset seed load test lint
+.PHONY: up down reset seed load test lint demo status
 
 up:
 	@docker compose up -d
@@ -19,3 +19,9 @@ test:
 
 lint:
 	@go vet ./...
+
+demo:
+	@go run ./cmd/demo
+
+status:
+	@go run ./cmd/status --watch
