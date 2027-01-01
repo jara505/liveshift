@@ -110,16 +110,52 @@ make demo
  go run ./cmd/demo
 ```
 
+**What the demo is:** a local, portfolio-oriented simulation of the migration
+flow. It runs against a local Docker Compose stack with seeded test data. It
+does not drive real traffic and is not intended for production use.
+
+**Observation window:** production gates wait 72h per cutover step (1% → 10% →
+50% → 100%) and require 24h with `outbox pending = 0` in Phase 1. The demo uses
+a short, configurable observation window (`--observation`, default `2s` per
+step) so the full flow finishes in under a minute. In the demo, Phase 1 checks
+`outbox pending = 0` immediately and does not wait 24h.
+
+**Ordered commands:**
+
+```bash
+# 1. Prerequisites (one time)
+docker compose version   # Docker + Docker Compose plugin
+go version               # Go 1.22+
+
+# 2. Optional: start from a clean environment
+make reset
+
+# 3. Run the full migration flow
+make demo
+
+# 4. Optional: keep containers running after the demo
+DATABASE_URL='postgres://liveshift:liveshift@localhost:5433/liveshift?sslmode=disable' \
+  go run ./cmd/demo --keep
+```
+
+`make demo` runs, in order: Docker Compose up → preflight (migrate + reset
+demo data) → seed → dual-write (drain outbox, pending = 0) → backfill →
+reconcile (0 divergences) → gradual cutover (1% → 10% → 50% → 100%) →
+TERMINADO. Each phase uses the real binaries under `cmd/` (`seed`, `worker`,
+`backfill`, `reconcile`, `traffic`). It stops Docker Compose at the end unless
+`--keep` is set, and exits with code 1 if any phase fails.
+
 **Flags:**
 
 | Flag | Default | Description |
 |---|---|---|
-| `--observation` | `2s` | Duration per cutover step (production: 72h) |
+| `--observation` | `2s` | Simulated observation window per cutover step (production gate: 72h) |
 | `--cutover-steps` | `1,10,50,100` | Comma-separated traffic percentages |
 | `--keep` | `false` | Do not stop Docker Compose after demo |
 | `--seed-size` | `100` | Number of test records to seed |
 
-The demo orchestrates all migration phases: preflight → dual-write → backfill → reconciliation → gradual cutover (1%→10%→50%→100%) → TERMINADO. A live view refreshes every second showing phase, traffic percentage, outbox lag, backfill progress, divergences, and gate status.
+A live view refreshes every second showing phase, traffic percentage, outbox
+lag, backfill progress, divergences, and gate status.
 
 ## Documentación
 

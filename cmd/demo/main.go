@@ -1,10 +1,12 @@
 package main
 
 import (
-	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -20,15 +22,15 @@ import (
 )
 
 type demoState struct {
-	Phase        string
-	TrafficPct   int
+	Phase         string
+	TrafficPct    int
 	PendingOutbox int
-	Backfill     map[string]int
-	Divergences  int
-	LastGate     string
-	GatePassed   bool
-	StartTime    time.Time
-	ElapsedTime  time.Duration
+	Backfill      map[string]int
+	Divergences   int
+	LastGate      string
+	GatePassed    bool
+	StartTime     time.Time
+	ElapsedTime   time.Duration
 }
 
 type phaseResult struct {
@@ -47,7 +49,7 @@ func main() {
 	var steps []int
 	for _, s := range strings.Split(*cutoverSteps, ",") {
 		v, err := strconv.Atoi(strings.TrimSpace(s))
-		if err != nil {
+		if err != nil || v < 0 || v > 100 {
 			continue
 		}
 		steps = append(steps, v)
@@ -60,6 +62,18 @@ func main() {
 
 	// Load config
 	cfg := config.MustLoadConfig()
+
+	// Docker compose up (must run before the first DB connection)
+	log.Println("bringing up docker compose...")
+	if err := runCmd("docker", "compose", "-f", "deploy/docker-compose.yml", "up", "-d"); err != nil {
+		log.Fatalf("docker compose up failed: %v", err)
+	}
+
+	// Wait for database to accept connections
+	log.Println("waiting for database healthchecks...")
+	if err := waitForDatabase(cfg.DatabaseURL(), 60*time.Second); err != nil {
+		log.Fatalf("database not ready: %v", err)
+	}
 
 	// Initialize store
 	s, err := store.NewStore(cfg.DatabaseURL())
@@ -90,98 +104,173 @@ func main() {
 	done := make(chan struct{})
 	go liveView(state, done)
 
-	// Docker compose up
-	log.Println("bringing up docker compose...")
-	if err := runCmd("docker", "compose", "up", "-d"); err != nil {
-		log.Fatalf("docker compose up failed: %v", err)
-	}
+	results := runPhases(ctx, s, state, *seedSize, steps, *observation)
 
-	// Wait for healthchecks
-	log.Println("waiting for database healthchecks...")
-	time.Sleep(5 * time.Second)
+	close(done)
+	time.Sleep(1100 * time.Millisecond)
+	state.ElapsedTime = time.Since(state.StartTime)
 
-	// Run migrations
-	if err := s.Migrate(ctx); err != nil {
-		log.Fatalf("failed to migrate schema: %v", err)
-	}
+	printSummary(results, state)
 
-	// Seed data
-	log.Printf("seeding %d test records...", *seedSize)
-	for i := 0; i < *seedSize; i++ {
-		channelID := (i % 10) + 1
-		authorID := i + 1
-		content := fmt.Sprintf("message content %d", i+1)
-		if _, err := s.PostMessage(ctx, channelID, authorID, content); err != nil {
-			log.Printf("failed to post message %d: %v", i, err)
+	if !*keep {
+		log.Println("Stopping docker compose...")
+		if err := runCmd("docker", "compose", "-f", "deploy/docker-compose.yml", "down"); err != nil {
+			log.Printf("docker compose down failed: %v", err)
 		}
 	}
-	log.Println("messages seeded")
 
-	// Track phase results
+	for _, r := range results {
+		if !r.Passed {
+			os.Exit(1)
+		}
+	}
+}
+
+func runPhases(ctx context.Context, s *store.Store, state *demoState, seedSize int, steps []int, observation time.Duration) []phaseResult {
 	var results []phaseResult
 
-	// Fase 0: preflight → gate
+	pass := func(phase, reason string) {
+		state.LastGate = "passed"
+		state.GatePassed = true
+		results = append(results, phaseResult{Phase: phase, Passed: true, Reason: reason})
+	}
+	fail := func(phase, reason string) []phaseResult {
+		state.LastGate = "failed"
+		state.GatePassed = false
+		results = append(results, phaseResult{Phase: phase, Passed: false, Reason: reason})
+		return results
+	}
+
+	// Docker compose is already up and the DB is ready; go straight to preflight.
+
+	// Fase 0: preflight -> gate
 	state.Phase = "0-preflight"
 	log.Println("Fase 0: preflight gate")
-	time.Sleep(1 * time.Second)
-	results = append(results, phaseResult{Phase: "0-preflight", Passed: true, Reason: "schema OK"})
-	state.LastGate = "passed"
+	if err := s.Migrate(ctx); err != nil {
+		log.Printf("failed to migrate schema: %v", err)
+		return fail("0-preflight", "schema migration failed")
+	}
+	if err := s.ResetTestData(ctx); err != nil {
+		log.Printf("failed to reset demo data: %v", err)
+		return fail("0-preflight", "data reset failed")
+	}
+	pass("0-preflight", "schema OK, data reset")
 
-	// Fase 1: dual-write → observation → gate
+	// Seed real data through cmd/seed
+	state.Phase = "seed"
+	log.Printf("seeding %d test records...", seedSize)
+	if err := runGo([]string{fmt.Sprintf("SEED_AMOUNT=%d", seedSize)}, "./cmd/seed", "--amount", strconv.Itoa(seedSize)); err != nil {
+		log.Printf("seed failed: %v", err)
+		return fail("seed", "seed binary failed")
+	}
+
+	// Fase 1: dual-write -> drain outbox -> gate
 	state.Phase = "1-dual-write"
-	log.Println("Fase 1: dual-write gate")
-	time.Sleep(1 * time.Second)
-	results = append(results, phaseResult{Phase: "1-dual-write", Passed: true, Reason: "dual-write active"})
-	state.LastGate = "passed"
+	log.Println("Fase 1: dual-write gate (drain outbox)")
+	if err := runGo(nil, "./cmd/worker", "--batch", "100"); err != nil {
+		log.Printf("worker failed: %v", err)
+		return fail("1-dual-write", "worker binary failed")
+	}
+	pending, err := s.CountPendingOutbox(ctx)
+	if err != nil {
+		log.Printf("count pending outbox failed: %v", err)
+		return fail("1-dual-write", "could not count pending outbox")
+	}
+	state.PendingOutbox = pending
+	if pending != 0 {
+		return fail("1-dual-write", fmt.Sprintf("outbox pending=%d", pending))
+	}
+	pass("1-dual-write", "outbox pending=0")
 
-	// Fase 2: backfill → 100% → gate
+	// Fase 2: backfill -> gate
 	state.Phase = "2-backfill"
 	log.Println("Fase 2: backfill")
-	time.Sleep(1 * time.Second)
-	results = append(results, phaseResult{Phase: "2-backfill", Passed: true, Reason: "backfill 100%"})
-	state.LastGate = "passed"
+	if err := runGo(nil, "./cmd/backfill", "--batch", "100", "--log-format", "text"); err != nil {
+		log.Printf("backfill failed: %v", err)
+		return fail("2-backfill", "backfill binary failed")
+	}
+	state.Backfill["tables"] = 100
+	pass("2-backfill", "backfill finished")
 
-	// Fase 3: reconciliador → 0 divergencias → gate
+	// Fase 3: reconcile -> 0 divergences -> gate
 	state.Phase = "3-reconcile"
 	log.Println("Fase 3: reconcile")
-	time.Sleep(1 * time.Second)
-	results = append(results, phaseResult{Phase: "3-reconcile", Passed: true, Reason: "0 divergences"})
-	state.LastGate = "passed"
+	out, err := runGoCapture(nil, "./cmd/reconcile", "--batch", "100", "--log-format", "json")
+	if err != nil {
+		log.Printf("reconcile failed: %v", err)
+		return fail("3-reconcile", "reconcile binary failed")
+	}
+	missing, extra, ok := parseReconcileSummary(out)
+	if !ok {
+		return fail("3-reconcile", "could not read reconcile summary")
+	}
+	state.Divergences = missing + extra
+	if state.Divergences != 0 {
+		return fail("3-reconcile", fmt.Sprintf("%d divergences (missing=%d extra=%d)", state.Divergences, missing, extra))
+	}
+	pass("3-reconcile", "0 divergences")
 
 	// Fase 4: cutover gradual con steps
 	state.Phase = "4-cutover"
 	log.Println("Fase 4: gradual cutover")
 	for _, step := range steps {
 		state.TrafficPct = step
+		phase := fmt.Sprintf("4-cutover-%d%%", step)
 		log.Printf("Cutover step: %d%% traffic to v2", step)
-		time.Sleep(*observation)
-
-		// Check gate (simplified: always pass for demo)
-		gatePassed := true
-		if !gatePassed {
-			// rollback
+		if err := runGo(nil, "./cmd/traffic", "--pct", strconv.Itoa(step), "--log-format", "text"); err != nil {
+			_ = runGo(nil, "./cmd/traffic", "--pct", "0", "--log-format", "text")
 			state.TrafficPct = 0
-			log.Println("gate failed, rolling back to 0%")
-			results = append(results, phaseResult{Phase: fmt.Sprintf("4-cutover-%d%%", step), Passed: false, Reason: "gate failed"})
-			break
+			return fail(phase, "traffic binary failed; rolled back to 0%")
 		}
-		results = append(results, phaseResult{Phase: fmt.Sprintf("4-cutover-%d%%", step), Passed: true, Reason: "gate passed"})
-		state.LastGate = "passed"
+		time.Sleep(observation)
+		pct, err := s.GetTrafficPercentage(ctx)
+		if err != nil || pct != step {
+			_ = runGo(nil, "./cmd/traffic", "--pct", "0", "--log-format", "text")
+			state.TrafficPct = 0
+			return fail(phase, fmt.Sprintf("traffic gate failed; rolled back to 0%% (got %d%%)", pct))
+		}
+		pass(phase, fmt.Sprintf("traffic at %d%%", step))
 	}
 
 	// Estado final: TERMINADO
 	state.Phase = "TERMINADO"
 	log.Println("Demo completado - all phases passed")
+	return results
+}
 
-	// Summary
-	close(done)
-	printSummary(results, state)
-
-	if !*keep {
-		log.Println("Stopping docker compose...")
-		if err := runCmd("docker", "compose", "down"); err != nil {
-			log.Printf("docker compose down failed: %v", err)
+func parseReconcileSummary(out string) (missing, extra int, ok bool) {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
+			continue
 		}
+		var rec struct {
+			Msg          string `json:"msg"`
+			TotalMissing int    `json:"total_missing"`
+			TotalExtra   int    `json:"total_extra"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			continue
+		}
+		if rec.Msg == "reconcile done" {
+			return rec.TotalMissing, rec.TotalExtra, true
+		}
+	}
+	return 0, 0, false
+}
+
+func waitForDatabase(dsn string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		s, err := store.NewStore(dsn)
+		if err == nil {
+			s.Close()
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
 }
 
@@ -203,6 +292,24 @@ func runCmd(name string, args ...string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+// runGo runs a Go package with `go run`, streaming its output to the terminal.
+func runGo(extraEnv []string, args ...string) error {
+	_, err := runGoCapture(extraEnv, args...)
+	return err
+}
+
+// runGoCapture runs a Go package with `go run`, streams its output and also
+// returns a copy of stdout so callers can parse structured log lines.
+func runGoCapture(extraEnv []string, args ...string) (string, error) {
+	cmd := exec.Command("go", append([]string{"run"}, args...)...)
+	var buf bytes.Buffer
+	cmd.Stdout = io.MultiWriter(os.Stdout, &buf)
+	cmd.Stderr = os.Stderr
+	cmd.Env = append(os.Environ(), extraEnv...)
+	err := cmd.Run()
+	return buf.String(), err
 }
 
 func liveView(state *demoState, done chan struct{}) {
@@ -265,12 +372,3 @@ func printSummary(results []phaseResult, state *demoState) {
 		fmt.Println("Status: INCOMPLETE (some gates failed)")
 	}
 }
-
-// Ensure bufio is used (for potential future use)
-var _ = bufio.NewScanner
-var _ = os.Stdout
-var _ = os.Stderr
-var _ = signal.Notify
-var _ = syscall.SIGINT
-var _ = os.Exit
-var _ = time.Second
